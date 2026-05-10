@@ -10,8 +10,10 @@
 #include <vector>
 
 #include "common/types.hpp"
+#include "kv/store.hpp"
 #include "net/client.hpp"
 #include "net/server.hpp"
+#include "raft/client_messages.hpp"
 #include "raft/log.hpp"
 #include "raft/messages.hpp"
 #include "storage/wal.hpp"
@@ -55,6 +57,8 @@ class RaftNode : public std::enable_shared_from_this<RaftNode> {
     Term     current_term() const noexcept { return term_snap_.load(std::memory_order_acquire); }
     NodeId   leader_hint()  const noexcept { return leader_snap_.load(std::memory_order_acquire); }
     NodeId   id()           const noexcept { return cfg_.id; }
+    const kv::KvStore& kv() const noexcept { return kv_; }
+    LogIndex commit_index() const noexcept { return commit_snap_.load(std::memory_order_acquire); }
 
    private:
     // ---------- driven on strand_ ----------
@@ -85,8 +89,23 @@ class RaftNode : public std::enable_shared_from_this<RaftNode> {
                                std::uint64_t corr_id);
     void handle_append_entries_reply(NodeId from, const AppendEntriesResp& resp);
 
+    void handle_client_put(const ClientPutReq& req,
+                           std::shared_ptr<net::Session> reply_to,
+                           std::uint64_t corr_id);
+    void handle_client_get(const ClientGetReq& req,
+                           std::shared_ptr<net::Session> reply_to,
+                           std::uint64_t corr_id);
+    void handle_client_delete(const ClientDeleteReq& req,
+                              std::shared_ptr<net::Session> reply_to,
+                              std::uint64_t corr_id);
+
     void broadcast_request_vote();
     void send_heartbeats();
+    void send_append_to(NodeId peer);
+
+    void maybe_advance_commit();
+    void apply_committed();
+    void fail_pending_with_not_leader();
 
     void persist_state();
     std::chrono::milliseconds random_election_timeout();
@@ -105,14 +124,37 @@ class RaftNode : public std::enable_shared_from_this<RaftNode> {
     storage::Wal                          wal_;
     storage::PersistentState              persistent_;  // current_term, voted_for
     RaftLog                               log_;
+    kv::KvStore                           kv_;
 
     // Volatile Raft state
     LogIndex                              commit_index_ = 0;
-    [[maybe_unused]] LogIndex             last_applied_ = 0;  // wired in phase 4
+    LogIndex                              last_applied_ = 0;
 
     // Leader-only
     std::map<NodeId, LogIndex>            next_index_;
     std::map<NodeId, LogIndex>            match_index_;
+    std::map<NodeId, LogIndex>            last_sent_index_;  // last index in flight per peer
+
+    // Pending client request (leader-only): waits for the index to commit
+    // and apply, then sends the reply on the original session.
+    struct PendingClient {
+        enum class Kind { Put, Get, Delete } kind;
+        std::weak_ptr<net::Session> session;
+        std::uint64_t               corr_id = 0;
+        std::string                 key;       // for Get: key to read on apply
+        ClientId                    client_id = 0;
+        RequestId                   request_id = 0;
+    };
+    std::map<LogIndex, PendingClient>     pending_;
+
+    // Idempotent dedup table: tracks the most recent completed write per
+    // client. Get requests are not deduped (they don't mutate state).
+    struct AppliedReply {
+        RequestId request_id = 0;
+        Status    status     = Status::Internal;
+        bool      existed    = false;  // for Delete
+    };
+    std::map<ClientId, AppliedReply>      session_table_;
 
     // Election-only
     std::size_t                           votes_received_ = 0;
@@ -121,6 +163,7 @@ class RaftNode : public std::enable_shared_from_this<RaftNode> {
     std::atomic<Role>     role_{Role::Follower};
     std::atomic<Term>     term_snap_{0};
     std::atomic<NodeId>   leader_snap_{kNoNode};
+    std::atomic<LogIndex> commit_snap_{0};
 
     std::mt19937                          rng_;
     std::uint64_t                         next_corr_id_ = 1;

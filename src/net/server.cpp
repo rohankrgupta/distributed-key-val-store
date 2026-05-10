@@ -5,8 +5,14 @@
 namespace dkvs::net {
 
 Server::Server(asio::io_context& io, std::uint16_t port, SessionFactory factory)
-    : acceptor_(io, asio::ip::tcp::endpoint(asio::ip::tcp::v4(), port)),
-      factory_(std::move(factory)) {}
+    : acceptor_(io),
+      factory_(std::move(factory)) {
+    asio::ip::tcp::endpoint ep(asio::ip::tcp::v4(), port);
+    acceptor_.open(ep.protocol());
+    acceptor_.set_option(asio::ip::tcp::acceptor::reuse_address(true));
+    acceptor_.bind(ep);
+    acceptor_.listen();
+}
 
 void Server::start() {
     do_accept();

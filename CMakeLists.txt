@@ -43,6 +43,9 @@ add_library(dkvs_core
   src/net/session.cpp
   src/net/server.cpp
   src/net/client.cpp
+  src/client/sync_client.cpp
+  src/kv/store.cpp
+  src/raft/client_messages.cpp
   src/raft/log.cpp
   src/raft/messages.cpp
   src/raft/node.cpp

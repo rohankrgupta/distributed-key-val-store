@@ -46,8 +46,9 @@ std::vector<LogEntry> RaftLog::entries_after(LogIndex idx_from) const {
     return out;
 }
 
-void RaftLog::merge_from_leader(LogIndex prev_log_index,
-                                const std::vector<LogEntry>& entries) {
+RaftLog::MergeResult RaftLog::merge_from_leader(LogIndex prev_log_index,
+                                                const std::vector<LogEntry>& entries) {
+    MergeResult out;
     LogIndex idx = prev_log_index;
     for (const auto& e : entries) {
         ++idx;
@@ -57,11 +58,15 @@ void RaftLog::merge_from_leader(LogIndex prev_log_index,
             }
             // Conflict: drop everything from here on.
             entries_.resize(idx - 1);
+            out.truncated    = true;
+            out.truncated_to = idx - 1;
         }
         LogEntry copy = e;
         copy.index = idx;
-        entries_.push_back(std::move(copy));
+        entries_.push_back(copy);
+        out.newly_appended.push_back(std::move(copy));
     }
+    return out;
 }
 
 }  // namespace dkvs::raft

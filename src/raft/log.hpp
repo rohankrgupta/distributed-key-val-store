@@ -40,12 +40,20 @@ class RaftLog {
     // exclusive on the left. Used by the leader to build AppendEntries.
     std::vector<LogEntry> entries_after(LogIndex idx_from) const;
 
+    struct MergeResult {
+        bool                    truncated      = false;  // any pre-existing entry was dropped
+        LogIndex                truncated_to   = 0;       // log was truncated so last index = this
+        std::vector<LogEntry>   newly_appended;           // entries actually added (in order)
+    };
+
     // Apply the log replication rules from §5.3 of the Raft paper:
     // for each leader-supplied entry, if there's a conflict at the same
     // index, truncate from there and append. Already-present matching
-    // entries are skipped (idempotent).
-    void merge_from_leader(LogIndex prev_log_index,
-                           const std::vector<LogEntry>& entries);
+    // entries are skipped (idempotent). The result tells the caller exactly
+    // what changed so the WAL can be kept in sync without rewriting every
+    // time.
+    MergeResult merge_from_leader(LogIndex prev_log_index,
+                                  const std::vector<LogEntry>& entries);
 
    private:
     // entries_[0] has index=1; we keep no sentinel.

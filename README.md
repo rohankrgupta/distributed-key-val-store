@@ -3,8 +3,7 @@
 A fault-tolerant distributed key-value store with Raft-style consensus.
 Written in C++20 with standalone Asio and a hand-rolled wire protocol.
 
-> **Status:** phases 1–3 complete (scaffold, networking, leader election + heartbeat).
-> Log replication, persistence, the KV state machine, client retries, and benchmarks land in subsequent sessions.
+> **Status:** phases 1–6 complete. Leader election, log replication, on-disk WAL, recovery from restart, and idempotent client retries all land tests. Throughput / latency benchmarks + a fault-injection harness are next.
 
 ---
 
@@ -46,6 +45,9 @@ The test suite includes:
 - Raft log append, query, and the Figure-7-style merge-with-conflict logic
 - 3-node election convergence (~250 ms wall time)
 - Leader failover after the leader is stopped
+- 3-node end-to-end PUT/GET/DELETE through the real wire protocol with a sync client
+- WAL: state + entries round-trip, file rewrite on truncate, tail-truncated record tolerated on replay
+- Single-node restart: write 3 keys, kill the process, restart, read all 3 back
 
 ---
 
@@ -71,9 +73,12 @@ The test suite includes:
 └────────────────────────────────┘
 ```
 
-- **One `io_context`, one worker thread.** All Raft state mutations are posted to a strand inside `RaftNode`. The two-thread Raft footgun (election timer racing AppendEntries) is avoided by construction.
+- **One `io_context`, one worker thread.** All Raft state mutations are posted to a strand inside `RaftNode`. The two-thread Raft footgun (election timer racing AppendEntries) is avoided by construction. Adding more I/O threads later only requires moving the strand off `io.get_executor()`.
 - **Hand-rolled wire format.** 20-byte header (`magic | version | type | corr_id | length`) + little-endian payload, with a length cap. No protobuf, no gRPC.
-- **Persistence is a stubbed interface.** `storage::Wal` keeps state in memory today; the file/fsync implementation drops in without touching `RaftNode`.
+- **Persistence is a real append-only WAL.** Each record is `[magic | crc32 | length | encoded LogEntry]`, fsynced after every append. State (`current_term`, `voted_for`) goes in `state.dat` via write-tmp + atomic rename + fsync of the directory. Tail-truncated records (crash mid-fsync) are detected by CRC and discarded on replay.
+- **Linearizable reads via the log.** `Get` is appended as a no-op log entry and the reply waits for that entry to commit. Slower than a `ReadIndex` optimization but obviously correct under leader change.
+- **Idempotent retries.** Each client tags requests with `(client_id, request_id)`. The leader keeps the most recent reply per client in a session table, so a retried `Put` after a crash mid-reply doesn't apply twice.
+- **Linearization point on leader change.** A new leader appends a no-op in its term so that prior-term entries can be committed (Raft §5.4.2). This is also what makes single-node restart recover its state machine.
 
 ## Wire format
 
@@ -93,9 +98,9 @@ All multi-byte integers little-endian. Strings & byte blobs are length-prefixed 
 | 1. Scaffold + RPC framing                 | ✅ | [src/net/](src/net/) |
 | 2. Asio session / server / peer link      | ✅ | [src/net/](src/net/) |
 | 3. Leader election + heartbeats           | ✅ | [src/raft/node.cpp](src/raft/node.cpp) |
-| 4. Log replication + commit + apply       | ⏳ | (next) |
-| 5. Persistence (WAL + snapshot)           | ⏳ | (next) |
-| 6. Client library + retries (idempotent)  | ⏳ | (next) |
+| 4. Log replication + commit + apply       | ✅ | [src/raft/node.cpp](src/raft/node.cpp), [src/kv/](src/kv/) |
+| 5. Persistence: on-disk WAL + replay      | ✅ | [src/storage/wal.cpp](src/storage/wal.cpp) |
+| 6. Client lib + idempotent retries        | ✅ | [src/client/](src/client/), session-table dedup in `RaftNode` |
 | 7. Fault-injection harness                | ⏳ | `sim/` |
 | 8. Throughput / latency benchmarks        | ⏳ | `bench/` |
 
@@ -106,9 +111,9 @@ src/
   common/   types, logging
   net/      frame codec, Asio session/server/peer link
   raft/     RaftLog, RaftNode (election + heartbeat)
-  storage/  WAL interface (in-mem stub today)
-  kv/       KV state machine (TODO)
-  client/   client library (TODO)
+  storage/  on-disk WAL (CRC32 + fsync + atomic state rename)
+  kv/       KV state machine (mutex-guarded hashmap)
+  client/   sync client (NotLeader redirect, RPC timeout)
   node/     main() — config parsing, signal handling
 tests/      gtest unit + integration
 sim/        fault-injection harness (TODO)
