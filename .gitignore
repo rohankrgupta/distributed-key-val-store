@@ -1,0 +1,14 @@
+build/
+build-*/
+*.o
+*.a
+*.dSYM/
+.cache/
+compile_commands.json
+.DS_Store
+*.swp
+.vscode/
+.idea/
+data/
+*.wal
+*.snapshot
